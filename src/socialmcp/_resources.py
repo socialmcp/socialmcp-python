@@ -86,7 +86,7 @@ def _settings_body(
         }
     )
     if not isinstance(default_networks, NotGiven):
-        body["defaultNetworks"] = None if default_networks is None else list(default_networks)
+        body["defaultNetworks"] = _list_or_none("default_networks", default_networks)
     return body
 
 
@@ -126,13 +126,20 @@ def _list_query(
     }
 
 
-def _list_or_none(values: Optional[Sequence[str]]) -> Optional[List[str]]:
-    return None if values is None else list(values)
+def _list(name: str, values: Sequence[str]) -> List[str]:
+    # A str is a Sequence[str] too: list("acc_1") would send ["a", "c", "c", "_", "1"].
+    if isinstance(values, (str, bytes)):
+        raise TypeError(f"{name} takes a list, e.g. {name}=[{values!r}], not a single string")
+    return list(values)
+
+
+def _list_or_none(name: str, values: Optional[Sequence[str]]) -> Optional[List[str]]:
+    return None if values is None else _list(name, values)
 
 
 def _times_body(times: Iterable[PostingTimeInput], accounts: Optional[Sequence[str]]) -> Dict[str, Any]:
     # An empty accounts list is sent as is (the API rejects it), never dropped: dropping it would mean every account.
-    return compact({"times": [camel_keys(t) for t in times], "accounts": _list_or_none(accounts)})
+    return compact({"times": [camel_keys(t) for t in times], "accounts": _list_or_none("accounts", accounts)})
 
 
 def _delete_query(from_networks: Optional[bool]) -> Dict[str, Optional[Union[str, int]]]:
@@ -259,7 +266,7 @@ class PostingTimes(_SyncResource):
         r = self._client._request(
             "GET",
             "/posting-times/next",
-            query={"accounts": ",".join(accounts), "units": units},
+            query={"accounts": ",".join(_list("accounts", accounts)), "units": units},
             timeout=timeout,
             max_retries=max_retries,
         )
@@ -314,7 +321,9 @@ class Posts(_SyncResource):
         """
         body = _post_body(text, parts, scheduled_at, posting_time, overrides, tiktok)
         # An empty list is sent (the API rejects it), never dropped: dropping it would mean the default networks.
-        body.update(compact({"networks": _list_or_none(networks), "accounts": _list_or_none(accounts)}))
+        body.update(
+            compact({"networks": _list_or_none("networks", networks), "accounts": _list_or_none("accounts", accounts)})
+        )
         body["idempotencyKey"] = idempotency_key or str(uuid.uuid4())
         r = self._client._request("POST", "/posts", body=body, timeout=timeout, max_retries=max_retries)
         return parse(CreatedPost, r)
@@ -620,7 +629,7 @@ class AsyncPostingTimes(_AsyncResource):
         r = await self._client._request(
             "GET",
             "/posting-times/next",
-            query={"accounts": ",".join(accounts), "units": units},
+            query={"accounts": ",".join(_list("accounts", accounts)), "units": units},
             timeout=timeout,
             max_retries=max_retries,
         )
@@ -660,7 +669,9 @@ class AsyncPosts(_AsyncResource):
         """Post now, schedule, or put the post in your next posting slot. See ``SocialMCP.posts.create``."""
         body = _post_body(text, parts, scheduled_at, posting_time, overrides, tiktok)
         # An empty list is sent (the API rejects it), never dropped: dropping it would mean the default networks.
-        body.update(compact({"networks": _list_or_none(networks), "accounts": _list_or_none(accounts)}))
+        body.update(
+            compact({"networks": _list_or_none("networks", networks), "accounts": _list_or_none("accounts", accounts)})
+        )
         body["idempotencyKey"] = idempotency_key or str(uuid.uuid4())
         r = await self._client._request("POST", "/posts", body=body, timeout=timeout, max_retries=max_retries)
         return parse(CreatedPost, r)

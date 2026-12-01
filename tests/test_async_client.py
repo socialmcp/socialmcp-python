@@ -10,6 +10,7 @@ import pytest
 
 from socialmcp import (
     APIConnectionError,
+    APIError,
     APITimeoutError,
     AsyncSocialMCP,
     NotFoundError,
@@ -153,6 +154,29 @@ async def test_typed_errors(api: FakeApi, asocial: AsyncSocialMCP) -> None:
     with pytest.raises(NotFoundError) as nf:
         await asocial.posts.get("nope")
     assert nf.value.code == "unknown" and nf.value.message == "<html>gone</html>"
+
+
+async def test_a_success_whose_body_is_not_json_raises_a_socialmcp_error(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    api.on("GET", "/api/v1/settings", Reply(200, raw=b"<html>Welcome to the proxy</html>", content_type="text/html"))
+    with pytest.raises(SocialMCPError, match=r"answered 200 with something that isn't JSON: <html>Welcome") as info:
+        await asocial.settings.get()
+    assert not isinstance(info.value, APIError)
+
+
+async def test_a_single_string_where_a_list_is_expected_is_refused_not_split_into_characters(
+    api: FakeApi, asocial: AsyncSocialMCP
+) -> None:
+    with pytest.raises(TypeError, match=r"accounts=\['acc_1'\]"):
+        await asocial.posts.create(text="Hi", accounts="acc_1")
+    with pytest.raises(TypeError, match=r"networks=\['x'\]"):
+        await asocial.posts.create(text="Hi", networks="x")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"accounts=\['acc_1'\]"):
+        await asocial.posting_times.set(times=[], accounts="acc_1")
+    with pytest.raises(TypeError, match=r"accounts=\['acc_1'\]"):
+        await asocial.posting_times.next(accounts="acc_1")
+    with pytest.raises(TypeError, match=r"default_networks=\['x'\]"):
+        await asocial.settings.update(default_networks="x")  # type: ignore[arg-type]
+    assert api.seen == []
 
 
 async def test_retries_with_the_same_idempotency_key_and_never_retries_429(

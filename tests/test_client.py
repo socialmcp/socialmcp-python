@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -341,7 +342,36 @@ def test_maps_statuses_to_classes_and_copes_with_a_body_that_is_not_json(api: Fa
     assert type(other.value) is APIError and other.value.code == "teapot"
 
 
-# ─── Retries ─────────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("raw", [b"<html>Welcome to the proxy</html>", b"\xff\xfe not utf-8"])
+def test_a_success_whose_body_is_not_json_raises_a_socialmcp_error(api: FakeApi, social: SocialMCP, raw: bytes) -> None:
+    api.on("GET", "/api/v1/settings", Reply(200, raw=raw, content_type="text/html"))
+    with pytest.raises(SocialMCPError, match=r"answered 200 with something that isn't JSON") as info:
+        social.settings.get()
+    assert not isinstance(info.value, APIError)
+    assert "proxy" in str(info.value) or "not utf-8" in str(info.value)
+    assert len(api.seen) == 1
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda s: s.posts.create(text="Hi", accounts="acc_1"),
+        lambda s: s.posts.create(text="Hi", networks="x"),
+        lambda s: s.posting_times.set(times=[], accounts="acc_1"),
+        lambda s: s.posting_times.next(accounts="acc_1"),
+        lambda s: s.settings.update(default_networks="x"),
+    ],
+    ids=["posts.create accounts", "posts.create networks", "posting_times.set", "posting_times.next", "settings"],
+)
+def test_a_single_string_where_a_list_is_expected_is_refused_not_split_into_characters(
+    api: FakeApi, social: SocialMCP, call: Any
+) -> None:
+    with pytest.raises(TypeError, match=r"takes a list, e\.g\. \w+=\['(acc_1|x)'\]"):
+        call(social)
+    assert api.seen == []
+
+
+# ─── Retries─────────────────────────────────────────────────────────────────────────────────────
 
 
 def test_retries_503_and_honours_retry_after_sending_the_same_idempotency_key(api: FakeApi, social: SocialMCP) -> None:

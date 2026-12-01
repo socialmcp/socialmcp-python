@@ -112,7 +112,15 @@ def _raise_for(response: httpx.Response) -> NoReturn:
 
 
 def _json(response: httpx.Response) -> Any:
-    return response.json() if response.content else None
+    if not response.content:
+        return None
+    try:
+        return response.json()
+    except ValueError:  # also a body that isn't UTF-8
+        raise SocialMCPError(
+            f"SocialMCP answered {response.status_code} with something that isn't JSON: "
+            + response.content[:200].decode("utf-8", "replace")
+        ) from None
 
 
 class SocialMCP(_BaseClient):
