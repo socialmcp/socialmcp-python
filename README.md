@@ -141,6 +141,13 @@ for post in social.posts.list_all(status=["failed", "missed"]):
 # Async
 async for post in async_social.posts.list_all(from_="2026-12-01T00:00:00Z", to="2026-12-31T00:00:00Z"):
     print(post.scheduled_at, post.parts[0].text)
+
+# Catch every post that published or failed since you last checked: the least recently changed come first,
+# so keep the updated_at of the last one and pass it next time.
+last_checked = datetime.now(timezone.utc) - timedelta(hours=1)
+for post in social.posts.list_all(updated_since=last_checked, status=["published", "partial", "failed"]):
+    print(post.status, post.id, [t.url for t in post.targets])
+    last_checked = post.updated_at
 ```
 
 `from_` has an underscore because `from` is a Python keyword.

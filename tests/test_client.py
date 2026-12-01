@@ -24,7 +24,7 @@ from socialmcp import (
 )
 from socialmcp.types import CreatedPost, Post
 
-from .fake_server import DROP, HANG, FakeApi, Reply, Seen, post, target
+from .fake_server import DROP, HANG, FakeApi, Reply, Seen, post, target, upload_link
 
 # ─── Client ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -572,3 +572,161 @@ def test_sends_an_image_over_5_mb_through_the_upload_link(api: FakeApi, social: 
     big.write_bytes(b"\0" * (5 * 1024 * 1024 + 1))
     assert social.media.upload(str(big)).id == "med_big"
     assert len(next(s for s in api.seen if s.method == "PUT").body) == 5 * 1024 * 1024 + 1
+
+
+# ─── Rules added after the first review ──────────────────────────────────────────────────────────
+
+
+def test_the_api_key_and_upload_links_never_show(api: FakeApi, social: SocialMCP) -> None:
+    link = {**upload_link(api.origin, 10, 10, 1), "uploadUrl": f"{api.origin}/u/upl_9.s3cr3t-signature"}
+    api.on("POST", "/api/v1/uploads", Reply(201, link))
+    upload = social.uploads.create(size=10)
+    assert upload.upload_url == link["uploadUrl"]
+    for shown in (repr(upload), str(upload)):
+        assert "s3cr3t" not in shown
+    for thing in (social, social.with_options(timeout=1), social.posts, social.media):
+        assert "smcp_test" not in repr(thing) and "smcp_test" not in str(thing)
+
+    api.on("GET", "/api/v1/me", Reply(401, {"error": {"code": "invalid_key", "message": "Bad key"}}))
+    with pytest.raises(AuthenticationError) as info:
+        social.me()
+    assert "smcp_test" not in str(info.value) and "smcp_test" not in repr(info.value)
+
+
+def test_the_sdks_own_headers_win_over_default_headers_in_any_case(api: FakeApi) -> None:
+    api.on("GET", "/api/v1/me", Reply(body={"user": {"id": "u1"}}))
+    defaults = {
+        "authorization": "Bearer someone-else",
+        "USER-AGENT": "my-app/1",
+        "X-SocialMCP-Client": "fake/9",
+        "X-Team": "growth",
+    }
+    with SocialMCP(api_key="k", base_url=api.url, default_headers=defaults) as custom:
+        custom.me()
+    h = api.seen[0].header_lists
+    assert h["authorization"] == ["Bearer k"]
+    assert h["user-agent"] == [f"socialmcp-python/{__version__}"]
+    assert h["x-socialmcp-client"] == [f"python/{__version__}"]
+    assert h["x-team"] == ["growth"]
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "call"),
+    [
+        ("/api/v1/networks", {}, lambda s: s.networks.list()),
+        ("/api/v1/accounts", {"accounts": None}, lambda s: s.accounts.list()),
+        ("/api/v1/posting-times/open", {"slots": []}, lambda s: s.posting_times.open(from_="a", to="b")),
+        ("/api/v1/posting-times/next", {"next": "soon"}, lambda s: s.posting_times.next(accounts=["acc_1"])),
+        ("/api/v1/posts", {"nextCursor": None}, lambda s: s.posts.list()),
+        ("/api/v1/posts", {"nextCursor": None}, lambda s: list(s.posts.list_all())),
+        ("/api/v1/posts/pst_1", "a string", lambda s: s.posts.get("pst_1")),
+        ("/api/v1/posts/pst_1", [1, 2], lambda s: s.posts.get("pst_1")),
+    ],
+)
+def test_an_answer_missing_what_it_must_have_raises_a_socialmcp_error_not_retried(
+    api: FakeApi, social: SocialMCP, path: str, body: Any, call: Any
+) -> None:
+    api.on("GET", path, Reply(body=body))
+    with pytest.raises(SocialMCPError) as info:
+        call(social)
+    assert not isinstance(info.value, APIError)
+    assert len(api.seen) == 1
+
+
+def test_an_empty_success_body_where_a_list_is_needed_raises_a_socialmcp_error(api: FakeApi, social: SocialMCP) -> None:
+    api.on("GET", "/api/v1/networks", Reply(200, raw=b""))
+    with pytest.raises(SocialMCPError, match="no networks list"):
+        social.networks.list()
+
+
+def test_the_timeout_covers_the_whole_response_body(api: FakeApi, social: SocialMCP) -> None:
+    # Each byte arrives well within the timeout, but the whole body takes about 4 s.
+    api.on("GET", "/api/v1/me", Reply(body={"user": {"id": "u1"}, "pad": "x" * 60}, drip=0.05))
+    started = time.monotonic()
+    with pytest.raises(APITimeoutError):
+        social.me(timeout=0.5, max_retries=0)
+    assert time.monotonic() - started < 1.5
+
+
+def test_refuses_an_empty_file_before_any_request(api: FakeApi, social: SocialMCP, tmp_path: Path) -> None:
+    empty = tmp_path / "empty.mp4"
+    empty.write_bytes(b"")
+    with pytest.raises(SocialMCPError, match=r"empty\.mp4 is empty"):
+        social.media.upload(empty)
+    with pytest.raises(SocialMCPError, match="is empty"):
+        social.media.upload(b"", filename="logo.png")
+    assert api.seen == []
+
+
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "binary/octet-stream", ""])
+def test_a_generic_content_type_falls_back_to_the_extension(api: FakeApi, social: SocialMCP, content_type: str) -> None:
+    api.on("POST", "/api/v1/uploads", Reply(201, upload_link(api.origin, 4, 4, 1)))
+    api.on("PUT", "/u/upl_9/parts/1", Reply(body={}))
+    api.on("POST", "/u/upl_9/complete", Reply(body={"id": "med_vid", "mime": "video/mp4", "size": 4}))
+    assert social.media.upload(b"\0\0\0\0", filename="clip.mp4", content_type=content_type).id == "med_vid"
+    assert [s.path for s in api.seen] == ["/api/v1/uploads", "/u/upl_9/parts/1", "/u/upl_9/complete"]
+
+
+def test_an_explicit_video_type_sends_a_file_without_a_video_extension_as_video(
+    api: FakeApi, social: SocialMCP
+) -> None:
+    api.on("POST", "/api/v1/uploads", Reply(201, upload_link(api.origin, 4, 4, 1)))
+    api.on("PUT", "/u/upl_9/parts/1", Reply(body={}))
+    api.on("POST", "/u/upl_9/complete", Reply(body={"id": "med_vid", "mime": "video/mp4", "size": 4}))
+    assert social.media.upload(b"\0\0\0\0", filename="recording.bin", content_type="video/mp4").id == "med_vid"
+    assert api.seen[0].path == "/api/v1/uploads"
+
+
+@pytest.mark.parametrize(
+    ("size", "part_size", "parts"),
+    [(25, 10, 2), (25, 10, 4), (24, 10, 3), (25, 0, 3)],
+    ids=["too-few-parts", "too-many-parts", "other-size", "zero-part-size"],
+)
+def test_refuses_an_upload_link_that_does_not_fit_the_file(
+    api: FakeApi, social: SocialMCP, size: int, part_size: int, parts: int
+) -> None:
+    api.on("POST", "/api/v1/uploads", Reply(201, upload_link(api.origin, size, part_size, parts)))
+    with pytest.raises(SocialMCPError, match="doesn't fit this file"):
+        social.media.upload(bytes(25), filename="clip.mp4")
+    assert [s.path for s in api.seen] == ["/api/v1/uploads"]
+
+
+def test_video_parts_get_ten_minutes_unless_the_upload_has_its_own_timeout(api: FakeApi) -> None:
+    api.on("POST", "/api/v1/uploads", Reply(201, upload_link(api.origin, 4, 4, 1)))
+
+    def slow(_s: Seen) -> Reply:
+        time.sleep(0.6)  # longer than the client's timeout
+        return Reply(body={})
+
+    api.on("PUT", "/u/upl_9/parts/1", slow)
+    api.on("POST", "/u/upl_9/complete", Reply(body={"id": "med_vid", "mime": "video/mp4", "size": 4}))
+    with SocialMCP(api_key="k", base_url=api.url, timeout=0.3, max_retries=0) as quick:
+        assert quick.media.upload(b"\0\0\0\0", filename="clip.mp4").id == "med_vid"
+        with pytest.raises(APITimeoutError):
+            quick.media.upload(b"\0\0\0\0", filename="clip.mp4", timeout=0.3)
+
+
+def test_list_all_stops_on_an_empty_next_cursor(api: FakeApi, social: SocialMCP) -> None:
+    api.on("GET", "/api/v1/posts", Reply(body={"posts": [post(id="a")], "nextCursor": ""}))
+    assert [p.id for p in social.posts.list_all()] == ["a"]
+    assert len(api.seen) == 1
+
+
+def test_lists_posts_changed_since_a_time_and_pages_through_them(api: FakeApi, social: SocialMCP) -> None:
+    def pages(s: Seen) -> Reply:
+        if "cursor" not in s.query:
+            return Reply(body={"posts": [post(id="a", updatedAt="2030-01-01T10:00:00.000Z")], "nextCursor": "c2"})
+        return Reply(body={"posts": [post(id="b", status="failed")], "nextCursor": None})
+
+    api.on("GET", "/api/v1/posts", pages)
+    since = datetime(2030, 1, 1, 9, 30, tzinfo=timezone.utc)
+    page = social.posts.list(updated_since=since, limit=1)
+    assert page.posts[0].updated_at == datetime(2030, 1, 1, 10, 0, tzinfo=timezone.utc)
+    api.seen.clear()
+
+    ids = [p.id for p in social.posts.list_all(updated_since=since, status=["published", "failed"])]
+    assert ids == ["a", "b"]
+    assert [s.query for s in api.seen] == [
+        {"updatedSince": "2030-01-01T09:30:00.000Z", "status": "published,failed"},
+        {"updatedSince": "2030-01-01T09:30:00.000Z", "status": "published,failed", "cursor": "c2"},
+    ]

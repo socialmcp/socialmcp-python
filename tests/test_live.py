@@ -65,8 +65,14 @@ def test_schedules_finds_edits_cancels_and_deletes_a_post(live: SocialMCP) -> No
         repeat = live.posts.create(text=f"{PREFIX} 2", accounts=[account.id], scheduled_at=later, idempotency_key=key)
         assert repeat.id == again.id
 
+        # A change shows up when listing what changed since just before it, least recently changed first.
+        just_before = datetime.now(timezone.utc) - timedelta(seconds=2)
         edited = live.posts.update(created.id, text=f"{PREFIX}, edited")
         assert edited.parts[0].text == f"{PREFIX}, edited"
+        assert edited.updated_at >= just_before
+        changed = list(live.posts.list_all(updated_since=just_before, limit=1))
+        assert created.id in [p.id for p in changed]
+        assert [p.updated_at for p in changed] == sorted(p.updated_at for p in changed)
 
         found = [p.id for p in live.posts.list_all(from_=when - timedelta(days=1), to=when + timedelta(days=1))]
         assert created.id in found and again.id in found

@@ -19,7 +19,8 @@ from urllib.parse import quote
 
 from typing_extensions import Literal
 
-from ._files import IMAGE_LIMIT, FileInput, Source
+from ._exceptions import SocialMCPError
+from ._files import IMAGE_LIMIT, PART_TIMEOUT, FileInput, Source
 from ._utils import (
     NOT_GIVEN,
     DateInput,
@@ -30,6 +31,7 @@ from ._utils import (
     camel_keys,
     compact,
     iso,
+    list_of,
     overrides_body,
     parse,
     parse_list,
@@ -113,6 +115,7 @@ def _post_body(
 def _list_query(
     from_: Optional[DateInput],
     to: Optional[DateInput],
+    updated_since: Optional[DateInput],
     status: Optional[Union[PostStatus, str, Sequence[Union[PostStatus, str]]]],
     limit: Optional[int],
     cursor: Optional[str],
@@ -120,10 +123,31 @@ def _list_query(
     return {
         "from": iso(from_),
         "to": iso(to),
+        "updatedSince": iso(updated_since),
         "status": status if status is None or isinstance(status, str) else ",".join(status),
         "limit": limit,
         "cursor": cursor,
     }
+
+
+def _page(data: Any) -> PostPage:
+    list_of(data, "posts")
+    return parse(PostPage, data)
+
+
+def _upload_timeout(client_timeout: float, timeout: Optional[float]) -> float:
+    # Sending a part takes as long as the connection needs: unless a timeout was passed for this upload, each
+    # part (and complete, which puts the video together) gets 10 minutes, or the client's timeout if longer.
+    return timeout if timeout is not None else max(client_timeout, PART_TIMEOUT)
+
+
+def _check_upload(up: Upload, size: int) -> None:
+    """The upload link must be for this file: its parts must cover it exactly, or the video would be cut or padded."""
+    if not (up.size == size and up.part_size > 0 and up.parts == -(-size // up.part_size)):
+        raise SocialMCPError(
+            f"The upload link doesn't fit this file ({size} bytes): it is for {up.size} bytes in {up.parts} parts "
+            f"of {up.part_size}. Nothing was sent."
+        )
 
 
 def _list(name: str, values: Sequence[str]) -> List[str]:
@@ -164,7 +188,7 @@ class Networks(_SyncResource):
     def list(self, *, timeout: Optional[float] = None, max_retries: Optional[int] = None) -> List[NetworkInfo]:
         """Networks you can post to, with their character and image limits."""
         r = self._client._request("GET", "/networks", timeout=timeout, max_retries=max_retries)
-        return parse_list(NetworkInfo, r["networks"])
+        return parse_list(NetworkInfo, r, "networks")
 
 
 class SettingsResource(_SyncResource):
@@ -194,7 +218,7 @@ class Accounts(_SyncResource):
     def list(self, *, timeout: Optional[float] = None, max_retries: Optional[int] = None) -> List[Account]:
         """Your connected social accounts."""
         r = self._client._request("GET", "/accounts", timeout=timeout, max_retries=max_retries)
-        return parse_list(Account, r["accounts"])
+        return parse_list(Account, r, "accounts")
 
     def update(
         self,
@@ -252,7 +276,7 @@ class PostingTimes(_SyncResource):
             timeout=timeout,
             max_retries=max_retries,
         )
-        return parse_list(OpenPostingTime, r["open"])
+        return parse_list(OpenPostingTime, r, "open")
 
     def next(
         self,
@@ -270,7 +294,7 @@ class PostingTimes(_SyncResource):
             timeout=timeout,
             max_retries=max_retries,
         )
-        return parse_list(OpenPostingTime, r["next"])
+        return parse_list(OpenPostingTime, r, "next")
 
 
 class LoginLinks(_SyncResource):
@@ -333,23 +357,27 @@ class Posts(_SyncResource):
         *,
         from_: Optional[DateInput] = None,
         to: Optional[DateInput] = None,
+        updated_since: Optional[DateInput] = None,
         status: Optional[Union[PostStatus, Sequence[PostStatus]]] = None,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
         timeout: Optional[float] = None,
         max_retries: Optional[int] = None,
     ) -> PostPage:
-        """One page of posts. Newest first; with ``from_`` (a calendar range), earliest first. ``limit``: 1–500."""
-        query = _list_query(from_, to, status, limit, cursor)
-        return parse(
-            PostPage, self._client._request("GET", "/posts", query=query, timeout=timeout, max_retries=max_retries)
-        )
+        """One page of posts. Newest first; with ``from_`` (a calendar range), earliest first. ``limit``: 1–500.
+
+        ``updated_since``: only posts changed at or after this time (published, failed, edited…), least recently
+        changed first. Pass the ``updated_at`` of the last post you saw to catch everything that changed since.
+        """
+        query = _list_query(from_, to, updated_since, status, limit, cursor)
+        return _page(self._client._request("GET", "/posts", query=query, timeout=timeout, max_retries=max_retries))
 
     def list_all(
         self,
         *,
         from_: Optional[DateInput] = None,
         to: Optional[DateInput] = None,
+        updated_since: Optional[DateInput] = None,
         status: Optional[Union[PostStatus, Sequence[PostStatus]]] = None,
         limit: Optional[int] = None,
         timeout: Optional[float] = None,
@@ -365,7 +393,14 @@ class Posts(_SyncResource):
         cursor: Optional[str] = None
         while True:
             page = self.list(
-                from_=from_, to=to, status=status, limit=limit, cursor=cursor, timeout=timeout, max_retries=max_retries
+                from_=from_,
+                to=to,
+                updated_since=updated_since,
+                status=status,
+                limit=limit,
+                cursor=cursor,
+                timeout=timeout,
+                max_retries=max_retries,
             )
             yield from page.posts
             cursor = page.next_cursor
@@ -485,16 +520,23 @@ class MediaResource(_SyncResource):
             file: A path, the file's bytes, or a file opened in binary mode.
             alt: What the image or video shows, for people who can't see it.
             filename: Defaults to the file's name.
-            content_type: Defaults from the file name (jpg, png, webp, gif, mp4, mov).
+            content_type: Defaults from the file name (jpg, png, webp, gif, mp4, mov). Pass a ``video/…`` type to
+                send a file with no or another extension as a video.
+            timeout: For each request of this upload. Unset, each video part gets 10 minutes (or the client's
+                timeout if longer).
         """
         src = Source(file, filename=filename, content_type=content_type)
         try:
+            if not src.size:
+                raise SocialMCPError(f"{src.name} is empty (0 bytes): there is nothing to upload.")
             if not src.is_video and src.size <= IMAGE_LIMIT:
                 r = self._client._request(
                     "POST", "/media", **_image_form(src, alt), timeout=timeout, max_retries=max_retries
                 )
                 return parse(Media, r)
             up = self._client.uploads.create(size=src.size, alt=alt, timeout=timeout, max_retries=max_retries)
+            _check_upload(up, src.size)
+            part_timeout = _upload_timeout(self._client.timeout, timeout)
             for n in range(1, up.parts + 1):
                 start = (n - 1) * up.part_size
                 end = min(start + up.part_size, src.size)
@@ -503,10 +545,12 @@ class MediaResource(_SyncResource):
                     url=f"{up.upload_url}/parts/{n}",
                     content=partial(src.iter_range, start, end),
                     content_length=end - start,
-                    timeout=timeout,
+                    timeout=part_timeout,
                     max_retries=max_retries,
                 )
-            r = self._client._request("POST", url=f"{up.upload_url}/complete", timeout=timeout, max_retries=max_retries)
+            r = self._client._request(
+                "POST", url=f"{up.upload_url}/complete", timeout=part_timeout, max_retries=max_retries
+            )
             return parse(Media, r)
         finally:
             src.close()
@@ -524,7 +568,7 @@ class AsyncNetworks(_AsyncResource):
     async def list(self, *, timeout: Optional[float] = None, max_retries: Optional[int] = None) -> List[NetworkInfo]:
         """Networks you can post to, with their character and image limits."""
         r = await self._client._request("GET", "/networks", timeout=timeout, max_retries=max_retries)
-        return parse_list(NetworkInfo, r["networks"])
+        return parse_list(NetworkInfo, r, "networks")
 
 
 class AsyncSettingsResource(_AsyncResource):
@@ -555,7 +599,7 @@ class AsyncAccounts(_AsyncResource):
     async def list(self, *, timeout: Optional[float] = None, max_retries: Optional[int] = None) -> List[Account]:
         """Your connected social accounts."""
         r = await self._client._request("GET", "/accounts", timeout=timeout, max_retries=max_retries)
-        return parse_list(Account, r["accounts"])
+        return parse_list(Account, r, "accounts")
 
     async def update(
         self,
@@ -615,7 +659,7 @@ class AsyncPostingTimes(_AsyncResource):
             timeout=timeout,
             max_retries=max_retries,
         )
-        return parse_list(OpenPostingTime, r["open"])
+        return parse_list(OpenPostingTime, r, "open")
 
     async def next(
         self,
@@ -633,7 +677,7 @@ class AsyncPostingTimes(_AsyncResource):
             timeout=timeout,
             max_retries=max_retries,
         )
-        return parse_list(OpenPostingTime, r["next"])
+        return parse_list(OpenPostingTime, r, "next")
 
 
 class AsyncLoginLinks(_AsyncResource):
@@ -681,22 +725,28 @@ class AsyncPosts(_AsyncResource):
         *,
         from_: Optional[DateInput] = None,
         to: Optional[DateInput] = None,
+        updated_since: Optional[DateInput] = None,
         status: Optional[Union[PostStatus, Sequence[PostStatus]]] = None,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
         timeout: Optional[float] = None,
         max_retries: Optional[int] = None,
     ) -> PostPage:
-        """One page of posts. Newest first; with ``from_`` (a calendar range), earliest first. ``limit``: 1–500."""
-        query = _list_query(from_, to, status, limit, cursor)
+        """One page of posts. Newest first; with ``from_`` (a calendar range), earliest first. ``limit``: 1–500.
+
+        ``updated_since``: only posts changed at or after this time (published, failed, edited…), least recently
+        changed first. Pass the ``updated_at`` of the last post you saw to catch everything that changed since.
+        """
+        query = _list_query(from_, to, updated_since, status, limit, cursor)
         r = await self._client._request("GET", "/posts", query=query, timeout=timeout, max_retries=max_retries)
-        return parse(PostPage, r)
+        return _page(r)
 
     async def list_all(
         self,
         *,
         from_: Optional[DateInput] = None,
         to: Optional[DateInput] = None,
+        updated_since: Optional[DateInput] = None,
         status: Optional[Union[PostStatus, Sequence[PostStatus]]] = None,
         limit: Optional[int] = None,
         timeout: Optional[float] = None,
@@ -712,7 +762,14 @@ class AsyncPosts(_AsyncResource):
         cursor: Optional[str] = None
         while True:
             page = await self.list(
-                from_=from_, to=to, status=status, limit=limit, cursor=cursor, timeout=timeout, max_retries=max_retries
+                from_=from_,
+                to=to,
+                updated_since=updated_since,
+                status=status,
+                limit=limit,
+                cursor=cursor,
+                timeout=timeout,
+                max_retries=max_retries,
             )
             for post in page.posts:
                 yield post
@@ -823,12 +880,16 @@ class AsyncMediaResource(_AsyncResource):
         """Upload an image (up to 5 MB) or a video (MP4 or MOV up to 1 GB). See ``SocialMCP.media.upload``."""
         src = Source(file, filename=filename, content_type=content_type)
         try:
+            if not src.size:
+                raise SocialMCPError(f"{src.name} is empty (0 bytes): there is nothing to upload.")
             if not src.is_video and src.size <= IMAGE_LIMIT:
                 r = await self._client._request(
                     "POST", "/media", **_image_form(src, alt), timeout=timeout, max_retries=max_retries
                 )
                 return parse(Media, r)
             up = await self._client.uploads.create(size=src.size, alt=alt, timeout=timeout, max_retries=max_retries)
+            _check_upload(up, src.size)
+            part_timeout = _upload_timeout(self._client.timeout, timeout)
             for n in range(1, up.parts + 1):
                 start = (n - 1) * up.part_size
                 end = min(start + up.part_size, src.size)
@@ -837,11 +898,11 @@ class AsyncMediaResource(_AsyncResource):
                     url=f"{up.upload_url}/parts/{n}",
                     content=partial(src.aiter_range, start, end),
                     content_length=end - start,
-                    timeout=timeout,
+                    timeout=part_timeout,
                     max_retries=max_retries,
                 )
             r = await self._client._request(
-                "POST", url=f"{up.upload_url}/complete", timeout=timeout, max_retries=max_retries
+                "POST", url=f"{up.upload_url}/complete", timeout=part_timeout, max_retries=max_retries
             )
             return parse(Media, r)
         finally:

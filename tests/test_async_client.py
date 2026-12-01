@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from socialmcp import (
     __version__,
 )
 
-from .fake_server import DROP, HANG, FakeApi, Reply, Seen, post
+from .fake_server import DROP, HANG, FakeApi, Reply, Seen, post, upload_link
 
 
 async def test_sends_the_api_key_and_client_headers(api: FakeApi, asocial: AsyncSocialMCP) -> None:
@@ -258,3 +259,69 @@ async def test_streams_a_video_from_disk_in_parts(api: FakeApi, asocial: AsyncSo
     assert all("authorization" not in p.headers for p in parts)
     assert parts[1].body + parts[2].body == data
     assert "authorization" not in api.seen[-1].headers
+
+
+async def test_the_timeout_covers_the_whole_response_body(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    # Each byte arrives well within the timeout, but the whole body takes about 4 s.
+    api.on("GET", "/api/v1/me", Reply(body={"user": {"id": "u1"}, "pad": "x" * 60}, drip=0.05))
+    started = time.monotonic()
+    with pytest.raises(APITimeoutError):
+        await asocial.me(timeout=0.5, max_retries=0)
+    assert time.monotonic() - started < 1.5
+
+
+async def test_an_answer_missing_a_required_list_raises_a_socialmcp_error(
+    api: FakeApi, asocial: AsyncSocialMCP
+) -> None:
+    api.on("GET", "/api/v1/networks", Reply(body={}))
+    api.on("GET", "/api/v1/posts", Reply(body={"nextCursor": None}))
+    with pytest.raises(SocialMCPError, match="no networks list"):
+        await asocial.networks.list()
+    with pytest.raises(SocialMCPError, match="no posts list"):
+        await asocial.posts.list()
+    assert len(api.seen) == 2
+
+
+async def test_uploads_refuse_empty_files_and_links_that_do_not_fit(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    with pytest.raises(SocialMCPError, match="is empty"):
+        await asocial.media.upload(b"", filename="clip.mp4")
+    assert api.seen == []
+    # A generic content type falls back to the .mov extension: a video, so it asks for an upload link.
+    api.on("POST", "/api/v1/uploads", Reply(201, upload_link(api.origin, 4, 2, 1)))
+    with pytest.raises(SocialMCPError, match="doesn't fit this file"):
+        await asocial.media.upload(b"\0\0\0\0", filename="clip.mov", content_type="binary/octet-stream")
+    assert [s.path for s in api.seen] == ["/api/v1/uploads"]
+
+
+async def test_video_parts_get_ten_minutes_unless_the_upload_has_its_own_timeout(api: FakeApi) -> None:
+    api.on("POST", "/api/v1/uploads", Reply(201, upload_link(api.origin, 4, 4, 1)))
+
+    def slow(_s: Seen) -> Reply:
+        time.sleep(0.6)  # longer than the client's timeout
+        return Reply(body={})
+
+    api.on("PUT", "/u/upl_9/parts/1", slow)
+    api.on("POST", "/u/upl_9/complete", Reply(body={"id": "med_vid", "mime": "video/mp4", "size": 4}))
+    async with AsyncSocialMCP(api_key="k", base_url=api.url, timeout=0.3, max_retries=0) as quick:
+        assert (await quick.media.upload(b"\0\0\0\0", filename="clip.mp4")).id == "med_vid"
+        with pytest.raises(APITimeoutError):
+            await quick.media.upload(b"\0\0\0\0", filename="clip.mp4", timeout=0.3)
+
+
+async def test_list_all_passes_updated_since_on_and_stops_on_an_empty_cursor(
+    api: FakeApi, asocial: AsyncSocialMCP
+) -> None:
+    def pages(s: Seen) -> Reply:
+        if "cursor" not in s.query:
+            return Reply(body={"posts": [post(id="a")], "nextCursor": "c2"})
+        return Reply(body={"posts": [post(id="b")], "nextCursor": ""})
+
+    api.on("GET", "/api/v1/posts", pages)
+    since = datetime(2030, 1, 1, 9, 30, tzinfo=timezone.utc)
+    posts = [p async for p in asocial.posts.list_all(updated_since=since)]
+    assert [p.id for p in posts] == ["a", "b"]
+    assert posts[0].updated_at == datetime(2029, 12, 1, 9, 0, tzinfo=timezone.utc)
+    assert [s.query for s in api.seen] == [
+        {"updatedSince": "2030-01-01T09:30:00.000Z"},
+        {"updatedSince": "2030-01-01T09:30:00.000Z", "cursor": "c2"},
+    ]

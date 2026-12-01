@@ -20,6 +20,7 @@ class Seen:
     headers: Dict[str, str]  # lower-case names
     body: bytes
     json: Any = None
+    header_lists: Dict[str, List[str]] = field(default_factory=dict)  # every value sent, by lower-case name
 
 
 @dataclass
@@ -29,6 +30,7 @@ class Reply:
     headers: Dict[str, str] = field(default_factory=dict)
     raw: Optional[bytes] = None  # sent as-is instead of JSON
     content_type: str = "application/json"
+    drip: float = 0  # seconds between the body's bytes (a slow server)
 
 
 DROP = "drop"  # close the connection without answering
@@ -94,6 +96,8 @@ class FakeApi:
         headers = {k.lower(): v for k, v in req.headers.items()}
         body = _read_body(req, headers)
         s = Seen(req.command, url.path, url.query, dict(parse_qsl(url.query)), headers, body)
+        for k, v in req.headers.items():
+            s.header_lists.setdefault(k.lower(), []).append(v)
         if headers.get("content-type", "").startswith("application/json"):
             s.json = json.loads(body)
         with self._lock:
@@ -123,7 +127,17 @@ class FakeApi:
         for k, v in reply.headers.items():
             req.send_header(k, v)
         req.end_headers()
-        req.wfile.write(data)
+        if not reply.drip:
+            req.wfile.write(data)
+            return
+        for i in range(len(data)):
+            if self._stop.wait(reply.drip):
+                return
+            try:
+                req.wfile.write(data[i : i + 1])
+                req.wfile.flush()
+            except OSError:  # the client gave up
+                return
 
 
 def _matches(pattern: Union[str, re.Pattern[str]], path: str) -> bool:
@@ -155,6 +169,7 @@ def post(**over: Any) -> Dict[str, Any]:
         "slotAt": None,
         "splitFrom": None,
         "publishedAt": None,
+        "updatedAt": "2029-12-01T09:00:00.000Z",
         "createdVia": "api",
         "createdByAgent": None,
         "needsApproval": False,
@@ -178,4 +193,17 @@ def target(**over: Any) -> Dict[str, Any]:
         "nextAttemptAt": None,
         "publishedAt": "2030-01-01T09:00:02.000Z",
         **over,
+    }
+
+
+def upload_link(origin: str, size: int, part_size: int, parts: int, upload_id: str = "upl_9") -> Dict[str, Any]:
+    """An upload link as POST /uploads sends it."""
+    return {
+        "id": upload_id,
+        "mediaId": "med_vid",
+        "size": size,
+        "partSize": part_size,
+        "parts": parts,
+        "uploadUrl": f"{origin}/u/{upload_id}",
+        "expiresAt": "2030-01-02T00:00:00.000Z",
     }

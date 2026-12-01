@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import time
 from types import TracebackType
@@ -81,17 +82,17 @@ class _BaseClient:
                 full = full.copy_merge_params(params)
         return full
 
-    def _headers(self, upload_link: bool) -> Dict[str, str]:
+    def _headers(self, upload_link: bool) -> httpx.Headers:
         if upload_link:
             # Upload links take no key (the link is the permission).
-            return {"Accept": "application/json", "User-Agent": f"socialmcp-python/{__version__}"}
-        return {
-            "Accept": "application/json",
-            "User-Agent": f"socialmcp-python/{__version__}",
-            "X-SocialMCP-Client": f"python/{__version__}",
-            **self._default_headers,
-            "Authorization": f"Bearer {self.api_key}",
-        }
+            return httpx.Headers({"Accept": "application/json", "User-Agent": f"socialmcp-python/{__version__}"})
+        headers = httpx.Headers({"Accept": "application/json"})
+        headers.update(self._default_headers)
+        # The SDK's own headers win over default_headers, whatever their case (setting one replaces every spelling).
+        headers["User-Agent"] = f"socialmcp-python/{__version__}"
+        headers["X-SocialMCP-Client"] = f"python/{__version__}"
+        headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
     def _init_resources(self) -> None:
         raise NotImplementedError
@@ -107,20 +108,32 @@ class _BaseClient:
         return clone
 
 
-def _raise_for(response: httpx.Response) -> NoReturn:
-    raise make_api_error(response.status_code, response.text, response.headers)
+class _DeadlinePassed(Exception):
+    """The attempt's timeout ran out while the body was still coming in."""
 
 
-def _json(response: httpx.Response) -> Any:
-    if not response.content:
+def _raise_for(response: httpx.Response, raw: bytes) -> NoReturn:
+    raise make_api_error(response.status_code, raw.decode("utf-8", "replace"), response.headers)
+
+
+def _json(status: int, raw: bytes) -> Any:
+    if not raw:
         return None
     try:
-        return response.json()
+        return json.loads(raw)
     except ValueError:  # also a body that isn't UTF-8
         raise SocialMCPError(
-            f"SocialMCP answered {response.status_code} with something that isn't JSON: "
-            + response.content[:200].decode("utf-8", "replace")
+            f"SocialMCP answered {status} with something that isn't JSON: " + raw[:200].decode("utf-8", "replace")
         ) from None
+
+
+def _read_by(chunks: Iterable[bytes], deadline: float) -> bytes:
+    body = bytearray()
+    for chunk in chunks:
+        body += chunk
+        if time.monotonic() > deadline:
+            raise _DeadlinePassed
+    return bytes(body)
 
 
 class SocialMCP(_BaseClient):
@@ -235,8 +248,10 @@ class SocialMCP(_BaseClient):
 
         attempt = 0
         while True:
+            # httpx's timeout is per read: the deadline makes it cover the whole attempt, body included.
+            deadline = time.monotonic() + wait
             try:
-                response = self._http.request(
+                request = self._http.build_request(
                     method,
                     target,
                     headers=headers,
@@ -246,7 +261,12 @@ class SocialMCP(_BaseClient):
                     content=content() if content is not None else None,
                     timeout=wait,
                 )
-            except httpx.TimeoutException as e:
+                response = self._http.send(request, stream=True)
+                try:
+                    raw = _read_by(response.iter_bytes(), deadline)
+                finally:
+                    response.close()
+            except (httpx.TimeoutException, _DeadlinePassed) as e:
                 error: APIConnectionError = APITimeoutError(f"Request timed out after {wait} s.")
                 cause: Exception = e
             except httpx.TransportError as e:
@@ -254,13 +274,13 @@ class SocialMCP(_BaseClient):
                 cause = e
             else:
                 if response.is_success:
-                    return _json(response)
+                    return _json(response.status_code, raw)
                 if attempt < retries and response.status_code in RETRY_STATUSES:
                     delay = retry_after(response.headers.get("retry-after"))
                     time.sleep(backoff(attempt) if delay is None else delay)
                     attempt += 1
                     continue
-                _raise_for(response)
+                _raise_for(response, raw)
             if attempt < retries:
                 time.sleep(backoff(attempt))
                 attempt += 1
@@ -376,7 +396,10 @@ class AsyncSocialMCP(_BaseClient):
         attempt = 0
         while True:
             try:
-                response = await self._http.request(
+                # httpx's timeout is per read: the deadline makes it cover the whole attempt, body included.
+                # (Only the body is cancelled: old httpcore versions lose track of a request cancelled mid-send.)
+                deadline = time.monotonic() + wait
+                request = self._http.build_request(
                     method,
                     target,
                     headers=headers,
@@ -386,7 +409,14 @@ class AsyncSocialMCP(_BaseClient):
                     content=content() if content is not None else None,
                     timeout=wait,
                 )
-            except httpx.TimeoutException as e:
+                response = await self._http.send(request, stream=True)
+                try:
+                    with anyio.fail_after(max(deadline - time.monotonic(), 0)):
+                        raw = b"".join([chunk async for chunk in response.aiter_bytes()])
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await response.aclose()
+            except (httpx.TimeoutException, TimeoutError) as e:
                 error: APIConnectionError = APITimeoutError(f"Request timed out after {wait} s.")
                 cause: Exception = e
             except httpx.TransportError as e:
@@ -394,13 +424,13 @@ class AsyncSocialMCP(_BaseClient):
                 cause = e
             else:
                 if response.is_success:
-                    return _json(response)
+                    return _json(response.status_code, raw)
                 if attempt < retries and response.status_code in RETRY_STATUSES:
                     delay = retry_after(response.headers.get("retry-after"))
                     await anyio.sleep(backoff(attempt) if delay is None else delay)
                     attempt += 1
                     continue
-                _raise_for(response)
+                _raise_for(response, raw)
             if attempt < retries:
                 await anyio.sleep(backoff(attempt))
                 attempt += 1

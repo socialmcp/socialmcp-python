@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel as _PydanticBaseModel
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 from pydantic.alias_generators import to_camel
 from typing_extensions import Literal, Required, TypedDict
 
@@ -196,6 +196,8 @@ class Post(BaseModel):
     split_from: Optional[str] = None
     """Set when this post was split off another one because its accounts' posting slots differ."""
     published_at: Optional[datetime] = None
+    updated_at: datetime
+    """The last time anything about the post changed: edited, moved, or a network's result (published, failed…)."""
     created_via: Union[Literal["mcp", "api", "cli", "n8n", "make", "dashboard"], str]
     created_by_agent: Optional[str] = None
     needs_approval: bool
@@ -246,7 +248,8 @@ class Upload(BaseModel):
     size: int
     part_size: int
     parts: int
-    upload_url: str
+    upload_url: str = Field(repr=False)
+    """The link the parts go to. It is a permission (no key needed), so it stays out of ``repr``."""
     expires_at: datetime
 
 

@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Type, TypeVar, 
 
 import pydantic
 
+from ._exceptions import SocialMCPError
 from .types import BaseModel, PartParam, PostingTimeParam, TikTokOptionsParam
 
 DateInput = Union[str, datetime, date]
@@ -90,7 +91,7 @@ def parse(model: Type[M], data: Any) -> M:
     except pydantic.ValidationError:
         if isinstance(data, dict):
             return _loose(model, cast(Dict[str, Any], data))
-        raise
+        raise SocialMCPError(f"SocialMCP's answer isn't a {model.__name__}: {str(data)[:200]}") from None
 
 
 def _loose(model: Type[M], data: Dict[str, Any]) -> M:
@@ -130,8 +131,16 @@ def _loose_value(annotation: Any, value: Any) -> Any:
     return value  # pyright: ignore[reportUnknownVariableType]
 
 
-def parse_list(model: Type[M], data: Any) -> List[M]:
-    return [parse(model, item) for item in data]
+def list_of(data: Any, key: str) -> List[Any]:
+    """The list a response must have. A missing one (a proxy page, an old server) is an error, not an empty list."""
+    value = cast(Dict[str, Any], data).get(key) if isinstance(data, dict) else None
+    if not isinstance(value, list):
+        raise SocialMCPError(f"SocialMCP's answer has no {key} list.")
+    return value  # pyright: ignore[reportUnknownVariableType]
+
+
+def parse_list(model: Type[M], data: Any, key: str) -> List[M]:
+    return [parse(model, item) for item in list_of(data, key)]
 
 
 RETRY_STATUSES = frozenset({408, 500, 502, 503, 504})

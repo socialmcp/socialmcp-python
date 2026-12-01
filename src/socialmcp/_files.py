@@ -13,6 +13,8 @@ FileInput = Union[str, "os.PathLike[str]", bytes, bytearray, memoryview, IO[byte
 """A file path, the file's bytes, or a file opened in binary mode (``open(path, "rb")``)."""
 
 IMAGE_LIMIT = 5 * 1024 * 1024
+PART_TIMEOUT = 600.0
+"""Default seconds for each video part (up to 16 MB) and for completing the upload: slow uplinks need minutes."""
 CHUNK = 64 * 1024
 
 TYPES = {
@@ -27,9 +29,19 @@ TYPES = {
 }
 
 
+GENERIC_TYPES = frozenset({"", "application/octet-stream", "binary/octet-stream"})
+
+
+def specific(content_type: Optional[str]) -> Optional[str]:
+    """The content type, unless it says nothing about the file (then the extension decides)."""
+    if content_type and content_type.split(";")[0].strip().lower() not in GENERIC_TYPES:
+        return content_type
+    return None
+
+
 def content_type_for(name: str) -> str:
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    return TYPES.get(ext) or mimetypes.guess_type(name)[0] or ""
+    return TYPES.get(ext) or specific(mimetypes.guess_type(name)[0]) or ""
 
 
 class Source:
@@ -65,11 +77,11 @@ class Source:
                 self.size = len(self._data)
 
         self.name = name or "file"
-        self.type = content_type or content_type_for(self.name)
+        self.type = specific(content_type) or content_type_for(self.name)
 
     @property
     def is_video(self) -> bool:
-        return self.type.startswith("video/")
+        return self.type.strip().lower().startswith("video/")
 
     def read(self, start: int, end: int) -> bytes:
         if self._data is not None:
