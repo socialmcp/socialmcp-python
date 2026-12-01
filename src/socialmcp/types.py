@@ -196,7 +196,7 @@ class Post(BaseModel):
     split_from: Optional[str] = None
     """Set when this post was split off another one because its accounts' posting slots differ."""
     published_at: Optional[datetime] = None
-    created_via: Union[Literal["mcp", "api", "cli", "dashboard"], str]
+    created_via: Union[Literal["mcp", "api", "cli", "n8n", "make", "dashboard"], str]
     created_by_agent: Optional[str] = None
     needs_approval: bool
     targets: List[Target]
