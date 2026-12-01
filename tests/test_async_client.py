@@ -108,6 +108,25 @@ async def test_calls_every_endpoint(api: FakeApi, asocial: AsyncSocialMCP) -> No
     assert bodies[16] == {"url": "https://example.com/a.png"}
 
 
+async def test_an_empty_accounts_list_for_posting_slots_is_sent_not_widened_to_every_account(
+    api: FakeApi, asocial: AsyncSocialMCP
+) -> None:
+    api.on("PUT", "/api/v1/posting-times", Reply(422, {"error": {"code": "invalid_request", "message": "Too few"}}))
+    with pytest.raises(UnprocessableEntityError):
+        await asocial.posting_times.set(times=[], accounts=[])
+    assert api.seen[0].json == {"times": [], "accounts": []}
+
+
+@pytest.mark.parametrize("field", ["networks", "accounts"])
+async def test_an_empty_networks_or_accounts_list_is_sent_not_widened_to_the_defaults(
+    api: FakeApi, asocial: AsyncSocialMCP, field: str
+) -> None:
+    api.on("POST", "/api/v1/posts", Reply(422, {"error": {"code": "invalid_request", "message": "Too few"}}))
+    with pytest.raises(UnprocessableEntityError):
+        await asocial.posts.create(text="Hi", idempotency_key="k", **{field: []})  # type: ignore[arg-type]
+    assert api.seen[0].json == {"text": "Hi", field: [], "idempotencyKey": "k"}
+
+
 async def test_list_all_is_an_async_iterator_that_follows_next_cursor(api: FakeApi, asocial: AsyncSocialMCP) -> None:
     def pages(s: Seen) -> Reply:
         if s.query.get("cursor") == "c2":

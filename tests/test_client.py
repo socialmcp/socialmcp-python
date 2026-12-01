@@ -233,6 +233,41 @@ def test_naive_datetimes_are_utc(api: FakeApi, social: SocialMCP) -> None:
     assert api.seen[0].json["scheduledAt"] == "2030-01-01T09:30:15.123Z"
 
 
+def test_camel_case_keys_in_parts_and_tiktok_options_are_sent_unchanged(api: FakeApi, social: SocialMCP) -> None:
+    # "camelCase works too" (types.py). Before pydantic 2.8, its to_camel turned mediaIds into mediaids.
+    api.on("POST", "/api/v1/posts", Reply(201, post()))
+    tiktok = {"privacy": "SELF_ONLY", "allowComment": True, "aiGenerated": False, "consent": True}
+    social.posts.create(
+        parts=[{"text": "1/1", "mediaIds": ["med_1"]}],
+        overrides={"linkedin": [{"text": "One post", "mediaIds": ["med_2"]}]},
+        tiktok={"acc_1": tiktok},
+        idempotency_key="k1",
+    )
+    body = api.seen[0].json
+    assert body["parts"] == [{"text": "1/1", "mediaIds": ["med_1"]}]
+    assert body["overrides"] == {"linkedin": [{"text": "One post", "mediaIds": ["med_2"]}]}
+    assert body["tiktok"] == {"acc_1": tiktok}
+
+
+def test_an_empty_accounts_list_for_posting_slots_is_sent_not_widened_to_every_account(
+    api: FakeApi, social: SocialMCP
+) -> None:
+    api.on("PUT", "/api/v1/posting-times", Reply(422, {"error": {"code": "invalid_request", "message": "Too few"}}))
+    with pytest.raises(UnprocessableEntityError):
+        social.posting_times.set(times=[], accounts=[])
+    assert api.seen[0].json == {"times": [], "accounts": []}
+
+
+@pytest.mark.parametrize("field", ["networks", "accounts"])
+def test_an_empty_networks_or_accounts_list_is_sent_not_widened_to_the_defaults(
+    api: FakeApi, social: SocialMCP, field: str
+) -> None:
+    api.on("POST", "/api/v1/posts", Reply(422, {"error": {"code": "invalid_request", "message": "Too few"}}))
+    with pytest.raises(UnprocessableEntityError):
+        social.posts.create(text="Hi", idempotency_key="k", **{field: ()})  # type: ignore[arg-type]
+    assert api.seen[0].json == {"text": "Hi", field: [], "idempotencyKey": "k"}
+
+
 def test_keeps_a_given_idempotency_key_and_passes_posting_time_next(api: FakeApi, social: SocialMCP) -> None:
     api.on("POST", "/api/v1/posts", Reply(201, post()))
     social.posts.create(text="Hi", posting_time="next", idempotency_key="mine")
@@ -336,6 +371,18 @@ def test_honours_retry_after_as_an_http_date(api: FakeApi, social: SocialMCP) ->
     started = time.monotonic()
     assert social.me().user.id == "u1"
     assert time.monotonic() - started < 0.4
+
+
+@pytest.mark.parametrize("value", ["NaN", "inf"])
+def test_a_retry_after_that_is_not_a_number_falls_back_to_backoff(api: FakeApi, social: SocialMCP, value: str) -> None:
+    api.on(
+        "GET", "/api/v1/me", Reply(503, {"error": {"code": "busy", "message": "x"}}, {"Retry-After": value}), times=1
+    )
+    api.on("GET", "/api/v1/me", Reply(body={"user": {"id": "u1"}}))
+    started = time.monotonic()
+    assert social.me().user.id == "u1"
+    assert time.monotonic() - started < 2  # the first backoff (about 0.5 s), not a crash or 60 s
+    assert len(api.seen) == 2
 
 
 def test_gives_up_after_max_retries_with_the_last_error(api: FakeApi, social: SocialMCP) -> None:

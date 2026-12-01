@@ -126,8 +126,13 @@ def _list_query(
     }
 
 
+def _list_or_none(values: Optional[Sequence[str]]) -> Optional[List[str]]:
+    return None if values is None else list(values)
+
+
 def _times_body(times: Iterable[PostingTimeInput], accounts: Optional[Sequence[str]]) -> Dict[str, Any]:
-    return compact({"times": [camel_keys(t) for t in times], "accounts": list(accounts) if accounts else None})
+    # An empty accounts list is sent as is (the API rejects it), never dropped: dropping it would mean every account.
+    return compact({"times": [camel_keys(t) for t in times], "accounts": _list_or_none(accounts)})
 
 
 def _delete_query(from_networks: Optional[bool]) -> Dict[str, Optional[Union[str, int]]]:
@@ -308,7 +313,8 @@ class Posts(_SyncResource):
             idempotency_key: Sending the same key again returns the first post instead of posting twice.
         """
         body = _post_body(text, parts, scheduled_at, posting_time, overrides, tiktok)
-        body.update(compact({"networks": networks and list(networks), "accounts": accounts and list(accounts)}))
+        # An empty list is sent (the API rejects it), never dropped: dropping it would mean the default networks.
+        body.update(compact({"networks": _list_or_none(networks), "accounts": _list_or_none(accounts)}))
         body["idempotencyKey"] = idempotency_key or str(uuid.uuid4())
         r = self._client._request("POST", "/posts", body=body, timeout=timeout, max_retries=max_retries)
         return parse(CreatedPost, r)
@@ -653,7 +659,8 @@ class AsyncPosts(_AsyncResource):
     ) -> CreatedPost:
         """Post now, schedule, or put the post in your next posting slot. See ``SocialMCP.posts.create``."""
         body = _post_body(text, parts, scheduled_at, posting_time, overrides, tiktok)
-        body.update(compact({"networks": networks and list(networks), "accounts": accounts and list(accounts)}))
+        # An empty list is sent (the API rejects it), never dropped: dropping it would mean the default networks.
+        body.update(compact({"networks": _list_or_none(networks), "accounts": _list_or_none(accounts)}))
         body["idempotencyKey"] = idempotency_key or str(uuid.uuid4())
         r = await self._client._request("POST", "/posts", body=body, timeout=timeout, max_retries=max_retries)
         return parse(CreatedPost, r)

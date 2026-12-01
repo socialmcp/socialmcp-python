@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.9', '3.10', '3.11', '3.12', '3.13']
+        python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -29,3 +29,13 @@ jobs:
       - run: uv run pyright
       - run: uv run pytest
       - run: uv build
+
+  # The oldest versions pyproject.toml allows (httpx 0.23, pydantic 2.0, anyio 3.5…) must work too.
+  test-lowest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.9 .venv-lowest
+      - run: uv pip install --python .venv-lowest --resolution lowest-direct . "pytest>=8" "pytest-asyncio>=0.24"
+      - run: .venv-lowest/bin/python -m pytest

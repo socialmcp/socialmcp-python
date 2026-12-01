@@ -207,7 +207,7 @@ Each `APIError` has `status`, `code`, `message`, `details` and the response `hea
 
 ## Retries
 
-Network errors, timeouts and 5xx answers are retried twice with backoff. `posts.create` sends an idempotency key, so a retry never posts twice; pass your own `idempotency_key` to make your own retries safe too. Posting limits (429) are not retried.
+Network errors, timeouts and server errors (408, 500, 502, 503, 504) are retried twice with backoff, honouring `Retry-After`. `posts.create` sends an idempotency key, so a retry never posts twice; pass your own `idempotency_key` to make your own retries safe too. Posting limits (429) are not retried.
 
 ## Configuration
 
@@ -235,7 +235,7 @@ Pass `http_client=httpx.Client(...)` (or `httpx.AsyncClient(...)`) to use a prox
 ## Links
 
 - [API reference](https://getsocialmcp.com/docs/api)
-- [Changelog](CHANGELOG.md)
+- [Changelog](https://github.com/socialmcp/socialmcp-python/blob/main/CHANGELOG.md)
 
 ## License
 

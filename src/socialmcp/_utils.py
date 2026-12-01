@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 import random
+import re
 import time
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -8,7 +10,6 @@ from functools import cache
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Type, TypeVar, Union, cast, get_args, get_origin
 
 import pydantic
-from pydantic.alias_generators import to_camel
 
 from .types import BaseModel, PartParam, PostingTimeParam, TikTokOptionsParam
 
@@ -51,7 +52,15 @@ def camel_keys(value: Union[BaseModel, Mapping[str, Any]]) -> Dict[str, Any]:
     """One level of snake_case → camelCase (camelCase keys pass through unchanged)."""
     if isinstance(value, pydantic.BaseModel):
         return value.model_dump(by_alias=True, exclude_none=True, mode="json")
-    return {to_camel(k): v for k, v in value.items()}
+    return {_to_camel(k): v for k, v in value.items()}
+
+
+_SNAKE = re.compile(r"_([a-z0-9])")
+
+
+def _to_camel(key: str) -> str:
+    # Not pydantic's to_camel: before pydantic 2.8 it lowercases camelCase keys (mediaIds → mediaids).
+    return _SNAKE.sub(lambda m: m.group(1).upper(), key)
 
 
 def parts_body(parts: Iterable[PartInput]) -> List[Dict[str, Any]]:
@@ -147,4 +156,6 @@ def retry_after(value: Optional[str]) -> Optional[float]:
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
         seconds = when.timestamp() - time.time()
+    if not math.isfinite(seconds):
+        return None
     return min(max(seconds, 0.0), 60.0)
