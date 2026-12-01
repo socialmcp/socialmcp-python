@@ -1,0 +1,217 @@
+"""AsyncSocialMCP: the same API, awaited. Covers what differs from the sync client's code paths."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from socialmcp import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncSocialMCP,
+    NotFoundError,
+    RateLimitError,
+    SocialMCPError,
+    UnprocessableEntityError,
+    __version__,
+)
+
+from .fake_server import DROP, HANG, FakeApi, Reply, Seen, post
+
+
+async def test_sends_the_api_key_and_client_headers(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    api.on("GET", "/api/v1/me", Reply(body={"user": {"id": "u1"}}))
+    assert (await asocial.me()).user.id == "u1"
+    h = api.seen[0].headers
+    assert h["authorization"] == "Bearer smcp_test"
+    assert h["x-socialmcp-client"] == f"python/{__version__}"
+
+
+def test_explains_a_missing_api_key() -> None:
+    with pytest.raises(SocialMCPError, match="SOCIALMCP_API_KEY"):
+        AsyncSocialMCP()
+
+
+async def test_calls_every_endpoint(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    api.on("GET", "/api/v1/networks", Reply(body={"networks": [{"id": "x"}]}))
+    api.on("GET", "/api/v1/settings", Reply(body={"timezone": "UTC"}))
+    api.on("PATCH", "/api/v1/settings", Reply(body={"timezone": "UTC"}))
+    api.on("GET", "/api/v1/accounts", Reply(body={"accounts": [{"id": "acc_1"}]}))
+    api.on("PATCH", "/api/v1/accounts/acc_1", Reply(body={"id": "acc_1"}))
+    api.on("POST", "/api/v1/accounts/connect", Reply(body={"url": "https://c", "expiresAt": "z"}))
+    api.on("PUT", "/api/v1/posting-times", Reply(body={"accounts": [], "moved": 0, "kept": 2}))
+    api.on("GET", "/api/v1/posting-times/open", Reply(body={"open": []}))
+    api.on("GET", "/api/v1/posting-times/next", Reply(body={"next": []}))
+    api.on("POST", "/api/v1/login-links", Reply(body={"url": "https://l", "expiresAt": "z"}))
+    api.on("POST", "/api/v1/posts", Reply(201, post()))
+    api.on("GET", "/api/v1/posts/pst_1", Reply(body=post()))
+    api.on("PATCH", "/api/v1/posts/pst_1", Reply(body=post()))
+    api.on("POST", "/api/v1/posts/pst_1/cancel", Reply(body=post(status="canceled")))
+    api.on("POST", "/api/v1/posts/pst_1/retry", Reply(body=post()))
+    api.on("DELETE", "/api/v1/posts/pst_1", Reply(body={"deleted": True, "deletedFrom": [], "stillLive": []}))
+    api.on("POST", "/api/v1/media", Reply(201, {"id": "med_1", "mime": "image/png", "size": 1, "alt": None}))
+    api.on("POST", "/api/v1/uploads", Reply(201, {"id": "upl_1"}))
+
+    await asocial.networks.list()
+    await asocial.settings.get()
+    await asocial.settings.update(approval_mode="ask_first", default_networks=["x"])
+    await asocial.accounts.list()
+    await asocial.accounts.update("acc_1", x_long_posts="off")
+    await asocial.accounts.connect("bluesky")
+    assert (await asocial.posting_times.set(times=[])).kept == 2
+    await asocial.posting_times.open(from_="2030-01-01T00:00:00Z", to=datetime(2030, 1, 8, tzinfo=timezone.utc))
+    await asocial.posting_times.next(accounts=["acc_1"])
+    await asocial.login_links.create()
+    await asocial.posts.create(
+        text="Hi", posting_time=datetime(2030, 1, 2, 9, tzinfo=timezone.utc), idempotency_key="k"
+    )
+    await asocial.posts.get("pst_1")
+    await asocial.posts.update("pst_1", posting_time="next")
+    assert (await asocial.posts.cancel("pst_1")).status == "canceled"
+    await asocial.posts.retry("pst_1")
+    deleted = await asocial.posts.delete("pst_1")
+    assert deleted.deleted and deleted.still_live == []
+    await asocial.media.create(url="https://example.com/a.png")
+    await asocial.uploads.create(size=1)
+
+    calls = [f"{s.method} {s.path}" + (f"?{s.raw_query}" if s.raw_query else "") for s in api.seen]
+    assert calls == [
+        "GET /api/v1/networks",
+        "GET /api/v1/settings",
+        "PATCH /api/v1/settings",
+        "GET /api/v1/accounts",
+        "PATCH /api/v1/accounts/acc_1",
+        "POST /api/v1/accounts/connect",
+        "PUT /api/v1/posting-times",
+        "GET /api/v1/posting-times/open?from=2030-01-01T00%3A00%3A00Z&to=2030-01-08T00%3A00%3A00.000Z",
+        "GET /api/v1/posting-times/next?accounts=acc_1",
+        "POST /api/v1/login-links",
+        "POST /api/v1/posts",
+        "GET /api/v1/posts/pst_1",
+        "PATCH /api/v1/posts/pst_1",
+        "POST /api/v1/posts/pst_1/cancel",
+        "POST /api/v1/posts/pst_1/retry",
+        "DELETE /api/v1/posts/pst_1",
+        "POST /api/v1/media",
+        "POST /api/v1/uploads",
+    ]
+    bodies = [s.json for s in api.seen]
+    assert bodies[2] == {"approvalMode": "ask_first", "defaultNetworks": ["x"]}
+    assert bodies[4] == {"xLongPosts": "off"}
+    assert bodies[6] == {"times": []}
+    assert bodies[9] == {}
+    assert bodies[10] == {"text": "Hi", "postingTime": "2030-01-02T09:00:00.000Z", "idempotencyKey": "k"}
+    assert bodies[12] == {"postingTime": "next"}
+    assert bodies[16] == {"url": "https://example.com/a.png"}
+
+
+async def test_list_all_is_an_async_iterator_that_follows_next_cursor(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    def pages(s: Seen) -> Reply:
+        if s.query.get("cursor") == "c2":
+            return Reply(body={"posts": [post(id="c")], "nextCursor": None})
+        return Reply(body={"posts": [post(id="a"), post(id="b")], "nextCursor": "c2"})
+
+    api.on("GET", "/api/v1/posts", pages)
+    ids = [p.id async for p in asocial.posts.list_all(from_="2030-01-01T00:00:00Z", status="scheduled")]
+    assert ids == ["a", "b", "c"]
+    assert [s.query.get("cursor") for s in api.seen] == [None, "c2"]
+    assert api.seen[0].query == {"from": "2030-01-01T00:00:00Z", "status": "scheduled"}
+
+
+async def test_typed_errors(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    api.on(
+        "POST",
+        "/api/v1/posts",
+        Reply(422, {"error": {"code": "too_long", "message": "Too long", "details": {"network": "x"}}}),
+    )
+    api.on("GET", "/api/v1/posts/nope", Reply(404, raw=b"<html>gone</html>", content_type="text/html"))
+    with pytest.raises(UnprocessableEntityError) as info:
+        await asocial.posts.create(text="x" * 300)
+    assert (info.value.code, info.value.details) == ("too_long", {"network": "x"})
+    with pytest.raises(NotFoundError) as nf:
+        await asocial.posts.get("nope")
+    assert nf.value.code == "unknown" and nf.value.message == "<html>gone</html>"
+
+
+async def test_retries_with_the_same_idempotency_key_and_never_retries_429(
+    api: FakeApi, asocial: AsyncSocialMCP
+) -> None:
+    api.on(
+        "POST",
+        "/api/v1/posts",
+        Reply(504, {"error": {"code": "timeout", "message": "Slow"}}, {"Retry-After": "0"}),
+        times=1,
+    )
+    api.on("POST", "/api/v1/posts", Reply(201, post()))
+    await asocial.posts.create(text="Hi")
+    assert len(api.seen) == 2
+    assert api.seen[0].json["idempotencyKey"] == api.seen[1].json["idempotencyKey"]
+
+    api.seen.clear()
+    api.on("GET", "/api/v1/me", Reply(429, {"error": {"code": "daily_limit", "message": "Limit"}}))
+    with pytest.raises(RateLimitError):
+        await asocial.me()
+    assert len(api.seen) == 1
+
+
+async def test_connection_errors_and_timeouts(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    api.on("GET", "/api/v1/me", DROP)
+    api.on("GET", "/api/v1/settings", HANG)
+    with pytest.raises(APIConnectionError):
+        await asocial.me(max_retries=1)
+    assert len(api.seen) == 2
+    with pytest.raises(APITimeoutError):
+        await asocial.settings.get(timeout=0.1, max_retries=0)
+
+
+async def test_uploads_an_image_as_multipart(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    api.on("POST", "/api/v1/media", Reply(201, {"id": "med_img", "mime": "image/jpeg", "size": 3, "alt": "Cat"}))
+    media = await asocial.media.upload(b"\xff\xd8\xff", filename="cat.jpg", alt="Cat")
+    assert media.id == "med_img"
+    text = api.seen[0].body.decode("latin1")
+    assert 'filename="cat.jpg"' in text and "Content-Type: image/jpeg" in text and "Cat" in text
+
+
+async def test_streams_a_video_from_disk_in_parts(api: FakeApi, asocial: AsyncSocialMCP, tmp_path: Path) -> None:
+    size = 200_000
+    part_size = 100_000
+    data = bytes(i % 253 for i in range(size))
+    file = tmp_path / "demo.mp4"
+    file.write_bytes(data)
+    api.on(
+        "POST",
+        "/api/v1/uploads",
+        Reply(
+            201,
+            {
+                "id": "upl_1",
+                "mediaId": "med_vid",
+                "size": size,
+                "partSize": part_size,
+                "parts": 2,
+                "uploadUrl": f"{api.origin}/u/upl_1",
+                "expiresAt": "z",
+            },
+        ),
+    )
+    failed: list[bool] = []
+
+    def part(s: Seen) -> Reply | str:
+        if s.path.endswith("/1") and not failed:
+            failed.append(True)
+            return DROP
+        return Reply(body={})
+
+    api.on("PUT", re.compile(r"^/u/upl_1/parts/\d$"), part)
+    api.on("POST", "/u/upl_1/complete", Reply(body={"id": "med_vid", "mime": "video/mp4", "size": size, "alt": "Demo"}))
+
+    media = await asocial.media.upload(file, alt="Demo")
+    assert media.id == "med_vid"
+    parts = [s for s in api.seen if s.method == "PUT"]
+    assert [p.path for p in parts] == ["/u/upl_1/parts/1", "/u/upl_1/parts/1", "/u/upl_1/parts/2"]
+    assert all("authorization" not in p.headers for p in parts)
+    assert parts[1].body + parts[2].body == data
+    assert "authorization" not in api.seen[-1].headers
