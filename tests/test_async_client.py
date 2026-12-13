@@ -20,6 +20,7 @@ from socialmcp import (
     UnprocessableEntityError,
     __version__,
 )
+from socialmcp.types import Article
 
 from .fake_server import DROP, HANG, FakeApi, Reply, Seen, post, upload_link
 
@@ -117,6 +118,34 @@ async def test_an_empty_accounts_list_for_posting_slots_is_sent_not_widened_to_e
     with pytest.raises(UnprocessableEntityError):
         await asocial.posting_times.set(times=[], accounts=[])
     assert api.seen[0].json == {"times": [], "accounts": []}
+
+
+async def test_publishes_an_x_article_and_edits_it_by_its_part(api: FakeApi, asocial: AsyncSocialMCP) -> None:
+    text = "# Why\n\nIt was **slow**."
+    article = {"title": "How we cut our build time in half", "cover": "med_cover"}
+    api.on("POST", "/api/v1/posts", Reply(201, post(kind="article", parts=[{"text": text, "article": article}])))
+    api.on(
+        "PATCH",
+        "/api/v1/posts/pst_1",
+        Reply(body=post(kind="article", parts=[{"text": "Shorter.", "article": {"title": "A new title"}}])),
+    )
+
+    created = await asocial.posts.create(
+        article={"title": "How we cut our build time in half", "cover": "med_cover"},
+        text=text,
+        networks=["x"],
+        idempotency_key="k",
+    )
+    assert api.seen[0].json == {"text": text, "article": article, "networks": ["x"], "idempotencyKey": "k"}
+    assert created.kind == "article"
+    assert created.parts[0].article is not None and created.parts[0].article.cover == "med_cover"
+
+    # A cover that isn't set is left out, on the post and on a part.
+    await asocial.posts.create(text="Body", article=Article(title="No cover"), idempotency_key="k")
+    assert api.seen[1].json == {"text": "Body", "article": {"title": "No cover"}, "idempotencyKey": "k"}
+    edited = await asocial.posts.update("pst_1", parts=[{"text": "Shorter.", "article": {"title": "A new title"}}])
+    assert api.seen[2].json == {"parts": [{"text": "Shorter.", "article": {"title": "A new title"}}]}
+    assert edited.parts[0].article == Article(title="A new title")
 
 
 @pytest.mark.parametrize("field", ["networks", "accounts"])

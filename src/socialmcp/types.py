@@ -16,6 +16,8 @@ from typing_extensions import Literal, Required, TypedDict
 
 __all__ = [
     "Account",
+    "Article",
+    "ArticleParam",
     "BaseModel",
     "Billing",
     "CreatedPost",
@@ -87,6 +89,10 @@ class NetworkInfo(BaseModel):
     """Takes threads: several parts posted as a chain."""
     max_images: int
     """Images per post (per part in a thread)."""
+    documents: bool = False
+    """Takes a PDF document in a post (LinkedIn shows it as a carousel)."""
+    articles: bool = False
+    """Has Articles: long-form posts with a title, written in Markdown (X, for accounts with an X subscription)."""
 
 
 class Settings(BaseModel):
@@ -115,6 +121,8 @@ class XAccount(BaseModel):
     subscription: Optional[str] = None
     long_posts: Union[XLongPosts, str]
     allows_long_posts: Optional[bool] = None
+    allows_articles: bool = False
+    """Whether the account can publish X Articles (it has an X subscription)."""
 
 
 class Account(BaseModel):
@@ -144,10 +152,30 @@ class OpenPostingTime(BaseModel):
     account_ids: List[str]
 
 
+class Article(BaseModel):
+    """Makes a part an X Article: a long-form post with a title, for X accounts with an X subscription.
+
+    The part's text is the body in Markdown: # and ## headings, **bold**, *italic*, ~~strikethrough~~, links,
+    lists, > quotes, --- dividers, code blocks, tables, $$ LaTeX $$, an uploaded image as
+    ![description](media_id "caption") on its own line, and a link to a post on X on its own line to embed it.
+    An Article is a single part. Other networks have no Articles: leave them out, or give them their own
+    version in overrides.
+    """
+
+    title: str
+    """Up to 300 characters."""
+    cover: Optional[str] = None
+    """The cover image: an id from media.create / media.upload."""
+
+
 class Part(BaseModel):
     text: str
+    """For an Article, its body in Markdown."""
     media_ids: Optional[List[str]] = None
-    """Ids from media.create / media.upload: images, or one video."""
+    """Ids from media.create / media.upload: images, or one video. For an Article this is worked out for you: its
+    cover and the images in its text."""
+    article: Optional[Article] = None
+    """Set when this part is an X Article: its title and cover."""
 
 
 class TikTokOptions(BaseModel):
@@ -188,7 +216,7 @@ class Target(BaseModel):
 class Post(BaseModel):
     id: str
     status: Union[PostStatus, str]
-    kind: Union[Literal["post", "thread"], str]
+    kind: Union[Literal["post", "thread", "article"], str]
     parts: List[Part]
     scheduled_at: datetime
     slot_at: Optional[datetime] = None
@@ -346,10 +374,30 @@ class SetPostingTimesResult(BaseModel):
 # Request shapes. Plain dicts with snake_case keys (camelCase works too), or the models above.
 
 
+class ArticleParam(TypedDict, total=False):
+    """Makes a part an X Article: a long-form post with a title, for X accounts with an X subscription.
+
+    The part's text is the body in Markdown: # and ## headings, **bold**, *italic*, ~~strikethrough~~, links,
+    lists, > quotes, --- dividers, code blocks, tables, $$ LaTeX $$, an uploaded image as
+    ![description](media_id "caption") on its own line, and a link to a post on X on its own line to embed it.
+    An Article is a single part. Other networks have no Articles: leave them out, or give them their own
+    version in overrides.
+    """
+
+    title: Required[str]
+    """Up to 300 characters."""
+    cover: str
+    """The cover image: an id from media.create / media.upload."""
+
+
 class PartParam(TypedDict, total=False):
     text: Required[str]
+    """For an Article, its body in Markdown."""
     media_ids: List[str]
-    """Ids from media.create / media.upload: images, or one video."""
+    """Ids from media.create / media.upload: images, or one video. For an Article this is worked out for you: its
+    cover and the images in its text."""
+    article: ArticleParam
+    """Publish this part as an X Article with this title."""
 
 
 class PostingTimeParam(TypedDict):

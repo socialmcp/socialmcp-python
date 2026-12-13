@@ -23,11 +23,13 @@ from ._exceptions import SocialMCPError
 from ._files import IMAGE_LIMIT, PART_TIMEOUT, FileInput, Source
 from ._utils import (
     NOT_GIVEN,
+    ArticleInput,
     DateInput,
     NotGiven,
     PartInput,
     PostingTimeInput,
     TikTokInput,
+    article_body,
     camel_keys,
     compact,
     iso,
@@ -316,6 +318,7 @@ class Posts(_SyncResource):
         self,
         *,
         text: Optional[str] = None,
+        article: Optional[ArticleInput] = None,
         parts: Optional[Iterable[PartInput]] = None,
         networks: Optional[Sequence[Network]] = None,
         accounts: Optional[Sequence[str]] = None,
@@ -334,6 +337,8 @@ class Posts(_SyncResource):
 
         Args:
             text: Shorthand for a single-part post.
+            article: With text: publish it as an X Article with this title (the text is its body in Markdown),
+                e.g. ``{"title": "...", "cover": cover.id}``. The cover is optional.
             parts: One item per post in a thread, e.g. ``[{"text": "1/2"}, {"text": "2/2", "media_ids": [...]}]``.
             networks: Defaults to your default networks (Settings).
             accounts: Specific account ids, instead of networks.
@@ -344,6 +349,8 @@ class Posts(_SyncResource):
             idempotency_key: Sending the same key again returns the first post instead of posting twice.
         """
         body = _post_body(text, parts, scheduled_at, posting_time, overrides, tiktok)
+        if article is not None:
+            body["article"] = article_body(article)
         # An empty list is sent (the API rejects it), never dropped: dropping it would mean the default networks.
         body.update(
             compact({"networks": _list_or_none("networks", networks), "accounts": _list_or_none("accounts", accounts)})
@@ -428,7 +435,8 @@ class Posts(_SyncResource):
     ) -> Post:
         """Edit or reschedule a post that hasn't gone out.
 
-        ``posting_time="next"``: the next slot open on all its accounts.
+        ``posting_time="next"``: the next slot open on all its accounts. ``text``: new text; an Article keeps its
+        title and cover (to change those, send ``parts`` with ``article``).
         """
         body = _post_body(text, parts, scheduled_at, posting_time, overrides, tiktok)
         r = self._client._request(
@@ -699,6 +707,7 @@ class AsyncPosts(_AsyncResource):
         self,
         *,
         text: Optional[str] = None,
+        article: Optional[ArticleInput] = None,
         parts: Optional[Iterable[PartInput]] = None,
         networks: Optional[Sequence[Network]] = None,
         accounts: Optional[Sequence[str]] = None,
@@ -712,6 +721,8 @@ class AsyncPosts(_AsyncResource):
     ) -> CreatedPost:
         """Post now, schedule, or put the post in your next posting slot. See ``SocialMCP.posts.create``."""
         body = _post_body(text, parts, scheduled_at, posting_time, overrides, tiktok)
+        if article is not None:
+            body["article"] = article_body(article)
         # An empty list is sent (the API rejects it), never dropped: dropping it would mean the default networks.
         body.update(
             compact({"networks": _list_or_none("networks", networks), "accounts": _list_or_none("accounts", accounts)})
@@ -797,7 +808,8 @@ class AsyncPosts(_AsyncResource):
     ) -> Post:
         """Edit or reschedule a post that hasn't gone out.
 
-        ``posting_time="next"``: the next slot open on all its accounts.
+        ``posting_time="next"``: the next slot open on all its accounts. ``text``: new text; an Article keeps its
+        title and cover (to change those, send ``parts`` with ``article``).
         """
         body = _post_body(text, parts, scheduled_at, posting_time, overrides, tiktok)
         r = await self._client._request(

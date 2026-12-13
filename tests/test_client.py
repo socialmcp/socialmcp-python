@@ -22,7 +22,7 @@ from socialmcp import (
     UnprocessableEntityError,
     __version__,
 )
-from socialmcp.types import CreatedPost, Post
+from socialmcp.types import Article, CreatedPost, Part, Post
 
 from .fake_server import DROP, HANG, FakeApi, Reply, Seen, post, target, upload_link
 
@@ -190,6 +190,114 @@ def test_converts_snake_case_arguments_to_camel_case(api: FakeApi, social: Socia
         },
         "idempotencyKey": "k1",
     }
+
+
+def test_publishes_an_x_article_with_its_title_and_cover_beside_the_markdown_text(
+    api: FakeApi, social: SocialMCP
+) -> None:
+    text = "# Why\n\nIt was **slow**."
+    article = {"title": "How we cut our build time in half", "cover": "med_cover"}
+    api.on(
+        "POST",
+        "/api/v1/posts",
+        Reply(201, post(kind="article", parts=[{"text": text, "article": article, "mediaIds": ["med_cover"]}])),
+    )
+    api.on(
+        "PATCH",
+        "/api/v1/posts/pst_1",
+        Reply(
+            body=post(
+                kind="article",
+                parts=[{"text": "Shorter.", "article": {"title": "A new title"}}],
+                targets=[target(parts=[{"text": "Shorter.", "article": {"title": "A new title"}}])],
+            )
+        ),
+    )
+
+    created = social.posts.create(
+        article={"title": "How we cut our build time in half", "cover": "med_cover"},
+        text=text,
+        networks=["x"],
+        idempotency_key="k",
+    )
+    assert api.seen[0].json == {"text": text, "article": article, "networks": ["x"], "idempotencyKey": "k"}
+    assert created.kind == "article"
+    assert created.parts[0].article == Article(title="How we cut our build time in half", cover="med_cover")
+    assert created.parts[0].media_ids == ["med_cover"]
+
+    edited = social.posts.update("pst_1", parts=[{"text": "Shorter.", "article": {"title": "A new title"}}])
+    assert api.seen[1].json == {"parts": [{"text": "Shorter.", "article": {"title": "A new title"}}]}
+    assert edited.parts[0].article is not None
+    assert edited.parts[0].article.title == "A new title" and edited.parts[0].article.cover is None
+    on_x = edited.targets[0].parts[0].article
+    assert on_x is not None and on_x.title == "A new title"
+
+
+def test_an_article_without_a_cover_is_sent_without_one_however_it_is_passed(api: FakeApi, social: SocialMCP) -> None:
+    api.on("POST", "/api/v1/posts", Reply(201, post()))
+    api.on("PATCH", "/api/v1/posts/pst_1", Reply(body=post()))
+    no_cover = {"title": "No cover"}
+
+    # The models that come back in responses can be sent again; a cover of None is the same as none.
+    social.posts.create(text="Body", article=Article(title="No cover"), idempotency_key="k")
+    social.posts.create(text="Body", article={"title": "No cover", "cover": None}, idempotency_key="k")
+    social.posts.create(
+        parts=[{"text": "Body", "article": Article(title="No cover")}],
+        overrides={"x": [Part(text="Body", article=Article(title="No cover"))]},
+        idempotency_key="k",
+    )
+    social.posts.update("pst_1", overrides={"x": [{"text": "Body", "article": {"title": "No cover", "cover": None}}]})
+
+    assert [s.json for s in api.seen] == [
+        {"text": "Body", "article": no_cover, "idempotencyKey": "k"},
+        {"text": "Body", "article": no_cover, "idempotencyKey": "k"},
+        {
+            "parts": [{"text": "Body", "article": no_cover}],
+            "overrides": {"x": [{"text": "Body", "article": no_cover}]},
+            "idempotencyKey": "k",
+        },
+        {"overrides": {"x": [{"text": "Body", "article": no_cover}]}},
+    ]
+
+
+def test_networks_and_accounts_say_what_takes_articles_and_documents(api: FakeApi, social: SocialMCP) -> None:
+    network = {"name": "N", "characterLimit": 280, "threads": True, "maxImages": 4}
+    api.on(
+        "GET",
+        "/api/v1/networks",
+        Reply(
+            body={
+                "networks": [
+                    {**network, "id": "x", "documents": False, "articles": True},
+                    {**network, "id": "linkedin", "documents": True, "articles": False},
+                    {**network, "id": "bluesky"},  # a server from before Articles
+                ]
+            }
+        ),
+    )
+    account = {"network": "x", "status": "active", "connectedAt": "2030-01-01T00:00:00.000Z"}
+    x = {"subscription": "Premium", "longPosts": "auto", "allowsLongPosts": True}
+    api.on(
+        "GET",
+        "/api/v1/accounts",
+        Reply(
+            body={
+                "accounts": [
+                    {**account, "id": "acc_1", "x": {**x, "allowsArticles": True}},
+                    {**account, "id": "acc_2", "x": x},  # a server from before Articles
+                ]
+            }
+        ),
+    )
+
+    networks = social.networks.list()
+    assert [(n.id, n.articles, n.documents) for n in networks] == [
+        ("x", True, False),
+        ("linkedin", False, True),
+        ("bluesky", False, False),
+    ]
+    accounts = social.accounts.list()
+    assert [a.x is not None and a.x.allows_articles for a in accounts] == [True, False]
 
 
 def test_turns_responses_into_snake_case_models_and_keeps_unknown_fields(api: FakeApi, social: SocialMCP) -> None:

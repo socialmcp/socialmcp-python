@@ -12,11 +12,12 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Type, TypeVar, 
 import pydantic
 
 from ._exceptions import SocialMCPError
-from .types import BaseModel, PartParam, PostingTimeParam, TikTokOptionsParam
+from .types import ArticleParam, BaseModel, PartParam, PostingTimeParam, TikTokOptionsParam
 
 DateInput = Union[str, datetime, date]
 """An ISO 8601 string, a datetime (naive ones are taken as UTC) or a date (midnight UTC)."""
 
+ArticleInput = Union[ArticleParam, BaseModel, Mapping[str, Any]]
 PartInput = Union[PartParam, BaseModel, Mapping[str, Any]]
 PostingTimeInput = Union[PostingTimeParam, BaseModel, Mapping[str, Any]]
 TikTokInput = Union[TikTokOptionsParam, BaseModel, Mapping[str, Any]]
@@ -64,8 +65,23 @@ def _to_camel(key: str) -> str:
     return _SNAKE.sub(lambda m: m.group(1).upper(), key)
 
 
+def article_body(article: ArticleInput) -> Dict[str, Any]:
+    """An Article's title and cover. An unset cover is left out, never sent as null."""
+    return {k: v for k, v in camel_keys(article).items() if v is not None}
+
+
+def _part_body(part: PartInput) -> Dict[str, Any]:
+    body = camel_keys(part)
+    # The article is the one nested object in a part: it may be a dict or an Article, with or without a cover.
+    if "article" in body:
+        article = body.pop("article")
+        if article is not None:
+            body["article"] = article_body(article)
+    return body
+
+
 def parts_body(parts: Iterable[PartInput]) -> List[Dict[str, Any]]:
-    return [camel_keys(p) for p in parts]
+    return [_part_body(p) for p in parts]
 
 
 def overrides_body(overrides: Mapping[str, Iterable[PartInput]]) -> Dict[str, Any]:
